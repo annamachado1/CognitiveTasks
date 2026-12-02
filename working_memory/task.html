@@ -9,8 +9,13 @@
   Browser version of working_memory/vwm_repeat_detection_task.py.
   Same parameters, sequence rules (truncated-normal ISIs, geometric target
   spacing, no-repeat window), scoring (hit / late / false alarm / duplicate),
-  practice-with-retry logic and output columns. Served by server.py, which
-  writes the data to data/<subject>/ exactly as the PsychoPy script does.
+  practice-with-retry logic and output columns.
+
+  DOWNLOAD-ONLY VERSION: nothing is sent anywhere. At the end of each run the
+  page offers the data as one zip file (or as separate files), with the same
+  columns as the PsychoPy script's files. It needs no server, so it can be
+  hosted as a static page (e.g. GitHub Pages) and the experimenter's laptop
+  can be off.
 
   Differences from the PsychoPy version:
   - Sizes are set in degrees of visual angle, using a credit-card screen
@@ -22,7 +27,7 @@
     tab took focus mid-stream).
   - The mean ISI, main task length and target rate are set on the start page
     (as in the PsychoPy dialog). They can be pre-filled from the link, e.g.
-    ?key=...&isi=2&minutes=15&targets=25
+    task.html?isi=2&minutes=15&targets=25 (also ?subject=N)
 -->
 <style>
   :root {
@@ -77,6 +82,10 @@
   #done { max-width: 36rem; padding: 3rem 1.5rem; display: none; }
   #done.on { display: block; }
   #downloads a { display: block; color: var(--ink); margin: .3rem 0; }
+  #downloads button.go { margin-top: .5rem; }
+  #downloads details { margin-top: 1.25rem; }
+  #downloads summary { cursor: pointer; }
+  #saved { font-weight: bold; margin-top: 1rem; }
   #perf { white-space: pre-line; font-size: 1.1rem; margin: 1rem 0 1.5rem; }
   #perf[hidden] { display: none; }
 </style>
@@ -87,7 +96,6 @@
   <h1>Repeat detection task</h1>
   <p class="lede">Letters and numbers appear one at a time. You press the spacebar when a symbol matches the one two before it. It takes about <span id="totalMin">17</span> minutes, runs full screen and needs a physical keyboard.</p>
 
-  <p id="keyProblem" class="problem" hidden>This link is missing its access key, so your data can’t be sent to the experimenter. Ask them for the full link. You can still run the task and download your data at the end.</p>
   <p id="paramProblem" class="problem" hidden></p>
 
   <label class="row"><span>Subject number</span>
@@ -206,9 +214,7 @@ const SEQUENCE_FIELDS = [
   "presentation_num", "onset_s", "symbol", "is_target", "nback_symbol",
   "repeat_lag", "isi_before_s", "isi_after_s", "retention_s",
 ];
-const TASK_VERSION = "web-1.1";
-const KEY = new URLSearchParams(location.search).get("key") || "";
-const CAN_SAVE = KEY !== "" && location.protocol.startsWith("http");
+const TASK_VERSION = "web-1.1-download";
 
 class AbortExperiment extends Error {
   constructor(reason) { super(reason); this.reason = reason; }
@@ -484,44 +490,9 @@ function validateSequence(stream, p) {
 
 // ---- Saving ----
 const Backup = { events: [], blocks: [], sequences: {}, params: null, subject: null, runId: null };
-const Saver = {
-  queue: [], busy: false, failed: false, pendingEvents: [],
-  send(msg) { this.queue.push(msg); this.pump(); },
-  async pump() {
-    if (this.busy || !CAN_SAVE) return;
-    this.busy = true;
-    while (this.queue.length) {
-      const msg = this.queue[0];
-      let ok = false;
-      for (let attempt = 0; attempt < 4 && !ok; attempt++) {
-        try {
-          const r = await fetch("/api/save", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...msg, key: KEY }),
-          });
-          if (r.ok) ok = true;
-          else if (r.status === 400 || r.status === 403 || r.status === 413) {
-            console.error("Save rejected:", r.status, await r.text());
-            break;
-          }
-        } catch (e) { /* network hiccup: retry */ }
-        if (!ok) await sleep(1000 * (attempt + 1));
-      }
-      if (!ok) this.failed = true;
-      this.queue.shift();
-    }
-    this.busy = false;
-  },
-  flushEvents(base) {
-    if (!this.pendingEvents.length) return;
-    this.send({ ...base, kind: "events", rows: this.pendingEvents.splice(0) });
-  },
-  async drain(timeoutMs = 20000) {
-    const t = performance.now();
-    while ((this.busy || this.queue.length) && performance.now() - t < timeoutMs) await sleep(100);
-    return !(this.busy || this.queue.length) && !this.failed && CAN_SAVE;
-  },
-};
+// This version sends nothing anywhere: the data stay in Backup until they
+// are downloaded at the end of the run.
+const Saver = { send() {}, flushEvents() {} };
 
 // ---- Display ----
 const stage = document.getElementById("stage");
@@ -801,12 +772,9 @@ function runStream(stream, duration, phase, logEvent, flushBase) {
 
 // ---- Main ----
 let running = false;
-window.addEventListener("beforeunload", e => { if (running) { e.preventDefault(); e.returnValue = ""; } });
-window.addEventListener("pagehide", () => {
-  if (CAN_SAVE && Saver.pendingEvents.length && navigator.sendBeacon && Backup.runId) {
-    const body = JSON.stringify({ key: KEY, subject: Backup.subject, run_id: Backup.runId, kind: "events", rows: Saver.pendingEvents.splice(0) });
-    navigator.sendBeacon("/api/save", new Blob([body], { type: "application/json" }));
-  }
+let awaitingDownload = false;   // a run has ended but its data haven't been downloaded
+window.addEventListener("beforeunload", e => {
+  if (running || awaitingDownload) { e.preventDefault(); e.returnValue = ""; }
 });
 
 async function runExperiment(subj, doPractice) {
@@ -912,7 +880,6 @@ async function runExperiment(subj, doPractice) {
         ev.run_id = runId; ev.subject = subj; ev.practice = phase === "practice" ? 1 : 0; ev.seed = seed;
         const row = EVENT_FIELDS.map(k => ev[k] ?? "");
         Backup.events.push(row);
-        Saver.pendingEvents.push(row);
       };
 
       const r = await runStream(stream, duration, label, logEvent, base);
@@ -977,25 +944,61 @@ async function runExperiment(subj, doPractice) {
   }
   else if (endReason.includes("left full screen")) title.textContent = "The task stopped because the page left full screen";
   else title.textContent = "The task was stopped";
-  text.textContent = "Saving your data…";
-
-  const saved = await Saver.drain();
-  if (saved) {
-    text.textContent = "Your data have been sent to the experimenter. You can close this tab.";
-  } else {
-    text.textContent = CAN_SAVE
-      ? "Your data couldn’t be sent to the experimenter (their computer may be offline). Download the files below and email them to the experimenter."
-      : "This link had no access key, so your data weren’t sent. Download the files below and email them to the experimenter.";
-    offerDownloads();
-  }
+  text.textContent = "Your data are not saved anywhere yet. Before closing this tab, " +
+    "click the button below to download them, then send the file to the researcher.";
+  offerDownloads();
 }
 
 function csvText(header, rows) {
   const cell = v => { const s = String(v ?? ""); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   return [header, ...rows].map(r => r.map(cell).join(",")).join("\r\n") + "\r\n";
 }
+// Minimal zip writer (stored, no compression), so all files download as one.
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function makeZip(files) {                            // files: [[name, text], ...]
+  const enc = new TextEncoder(), parts = [], central = [];
+  const d = new Date();
+  const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+  const dosDate = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  let offset = 0;
+  for (const [name, text] of files) {
+    const nameB = enc.encode(name), data = enc.encode(text), crc = crc32(data);
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true);
+    h.setUint16(10, dosTime, true); h.setUint16(12, dosDate, true); h.setUint32(14, crc, true);
+    h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, nameB.length, true);
+    parts.push(h.buffer, nameB, data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true);
+    c.setUint16(12, dosTime, true); c.setUint16(14, dosDate, true); c.setUint32(16, crc, true);
+    c.setUint32(20, data.length, true); c.setUint32(24, data.length, true); c.setUint16(28, nameB.length, true);
+    c.setUint32(42, offset, true);
+    central.push(c.buffer, nameB);
+    offset += 30 + nameB.length + data.length;
+  }
+  const cdSize = central.reduce((n, b) => n + b.byteLength, 0);
+  const e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true);
+  e.setUint32(12, cdSize, true); e.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, e.buffer], { type: "application/zip" });
+}
+
 function offerDownloads() {
   const s = Backup.subject, id = Backup.runId, box = document.getElementById("downloads");
+  if (!id) return;
   const files = [
     [`VWMcentre_s${s}_${id}_events.csv`, csvText(EVENT_FIELDS, Backup.events), "text/csv"],
     [`VWMcentre_s${s}_${id}_blocks.csv`, csvText(BLOCK_FIELDS, Backup.blocks), "text/csv"],
@@ -1003,12 +1006,43 @@ function offerDownloads() {
     ...Object.entries(Backup.sequences).map(([ph, rows]) =>
       [`VWMcentre_s${s}_${id}_${ph}_sequence.csv`, csvText(SEQUENCE_FIELDS, rows), "text/csv"]),
   ];
+  awaitingDownload = true;
+  const savedNote = document.createElement("p");
+  savedNote.id = "saved"; savedNote.hidden = true;
+  const markSaved = () => {
+    awaitingDownload = false;
+    savedNote.hidden = false;
+    savedNote.textContent = "Downloaded. Check your Downloads folder, send the file to the researcher, then you can close this tab.";
+  };
+
+  const zipName = `VWMcentre_s${s}_${id}.zip`;
+  const zipUrl = URL.createObjectURL(makeZip(files.map(([n, c]) => [n, c])));
+  const btn = document.createElement("button");
+  btn.className = "go"; btn.id = "zipBtn";
+  btn.textContent = "Download data";
+  btn.addEventListener("click", () => {
+    const a = document.createElement("a");
+    a.href = zipUrl; a.download = zipName;
+    document.body.appendChild(a); a.click(); a.remove();
+    markSaved();
+  });
+  box.appendChild(btn);
+  box.appendChild(savedNote);
+
+  // Fallback: the same files one at a time.
+  const det = document.createElement("details");
+  const sum = document.createElement("summary");
+  sum.textContent = "Download the files one at a time instead";
+  det.appendChild(sum);
+  const clicked = new Set();
   for (const [name, content, type] of files) {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([content], { type }));
-    a.download = name; a.textContent = `Download ${name}`;
-    box.appendChild(a);
+    a.download = name; a.textContent = name;
+    a.addEventListener("click", () => { clicked.add(name); if (clicked.size === files.length) markSaved(); });
+    det.appendChild(a);
   }
+  box.appendChild(det);
 }
 
 // ---- Setup page ----
@@ -1021,7 +1055,6 @@ function offerDownloads() {
     el.textContent = "The task parameters are invalid: " + problems.join("; ");
     el.hidden = false; startBtn.disabled = true;
   }
-  if (!CAN_SAVE) document.getElementById("keyProblem").hidden = false;
 
   const q = new URLSearchParams(location.search);
   if (q.get("subject") && /^\d+$/.test(q.get("subject"))) document.getElementById("subj").value = q.get("subject");
