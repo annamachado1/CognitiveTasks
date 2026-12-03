@@ -25,9 +25,10 @@
   - Leaving full screen during a stream ends the task, like Escape in PsychoPy.
   - Two extra event types: "Focus Lost" / "Focus Regained" (another window or
     tab took focus mid-stream).
-  - The mean ISI, main task length and target rate are set on the start page
-    (as in the PsychoPy dialog). They can be pre-filled from the link, e.g.
-    task.html?isi=2&minutes=15&targets=25 (also ?subject=N)
+  - The practice length, mean ISI, main task length and target rate are set
+    on the start page (as in the PsychoPy dialog). They can be pre-filled from
+    the link, e.g. task.html?practice_s=45&isi=2&minutes=15&targets=25
+    (also ?subject=N)
 -->
 <style>
   :root {
@@ -102,6 +103,10 @@
     <input id="subj" type="number" min="0" max="999999" step="1" value="1"></label>
 
   <label class="check"><input id="practice" type="checkbox" checked> Run practice first</label>
+
+  <label class="row" id="practiceRow"><span>Practice length (s)</span>
+    <input id="practiceSecs" type="number" min="0" step="any"></label>
+  <p class="hint" id="practiceHint">Length of each practice block. It runs a second time if the hit rate is low.</p>
 
   <label class="row"><span>Mean ISI (s)</span>
     <input id="isiMean" type="number" min="0" step="any"></label>
@@ -1058,23 +1063,31 @@ function offerDownloads() {
   if (q.get("subject") && /^\d+$/.test(q.get("subject"))) document.getElementById("subj").value = q.get("subject");
   document.getElementById("practice").checked = P.run_practice;
 
-  // Mean ISI, main task length and target rate (defaults from P; the link can
-  // pre-fill them with ?isi=..&minutes=..&targets=..).
+  // Practice length, mean ISI, main task length and target rate (defaults from
+  // P; the link can pre-fill them with ?practice_s=..&isi=..&minutes=..&targets=..).
+  const practiceBox = document.getElementById("practice");
+  const pracEl = document.getElementById("practiceSecs");
   const isiEl = document.getElementById("isiMean");
   const minEl = document.getElementById("taskMin");
   const rateEl = document.getElementById("targetRate");
   if (P.target_rate_mode !== "per_presentation") document.getElementById("rateLabel").textContent = "Targets per minute";
   document.getElementById("isiHint").textContent = `Blank gap between symbols (SD ${P.isi_sd} s).`;
   const num = k => (q.get(k) !== null && q.get(k) !== "" && Number.isFinite(Number(q.get(k)))) ? Number(q.get(k)) : null;
+  pracEl.value = num("practice_s") ?? P.practice_duration;
   isiEl.value = num("isi") ?? P.isi_mean;
   minEl.value = num("minutes") ?? P.stream_duration / 60;
   rateEl.value = num("targets") ?? targetRate(P);
   const showTotal = () => {
-    const m = Number(minEl.value);
-    const practiceMin = P.run_practice ? P.practice_max_runs * P.practice_duration / 60 : 0;
-    if (m > 0) document.getElementById("totalMin").textContent = Math.round(m + practiceMin + 0.5);
+    const m = Number(minEl.value), pr = Number(pracEl.value);
+    const practiceMin = practiceBox.checked && pr > 0 ? pr / 60 : 0;
+    if (m > 0) document.getElementById("totalMin").textContent = Math.round(m + practiceMin + 1);
+    // the practice length only matters when practice is ticked
+    pracEl.disabled = !practiceBox.checked;
+    document.getElementById("practiceRow").style.opacity = practiceBox.checked ? 1 : 0.5;
+    document.getElementById("practiceHint").style.opacity = practiceBox.checked ? 1 : 0.5;
   };
-  minEl.addEventListener("input", showTotal);
+  [minEl, pracEl].forEach(el => el.addEventListener("input", showTotal));
+  practiceBox.addEventListener("change", showTotal);
   showTotal();
 
   const card = document.getElementById("card"), slider = document.getElementById("cardSlider");
@@ -1094,21 +1107,28 @@ function offerDownloads() {
     if (!Number.isInteger(subj) || subj < 0 || subj > 999999) { alert("Enter a whole-number subject number."); return; }
     if (!(dist >= 20 && dist <= 200)) { alert("Enter a viewing distance between 20 and 200 cm."); return; }
 
-    const vals = [isiEl.value, minEl.value, rateEl.value];
+    const doPractice = practiceBox.checked;
+    const vals = [isiEl.value, minEl.value, rateEl.value, ...(doPractice ? [pracEl.value] : [])];
     if (vals.some(v => v.trim() === "" || !Number.isFinite(Number(v)))) {
-      alert("Mean ISI, main task length and targets must all be numbers."); return;
+      alert("Practice length, mean ISI, main task length and targets must all be numbers."); return;
     }
     const cand = { ...P, isi_mean: Number(isiEl.value), stream_duration: Number(minEl.value) * 60 };
+    if (doPractice) cand.practice_duration = Number(pracEl.value);
     if (cand.target_rate_mode === "per_presentation") cand.target_pct = Number(rateEl.value);
     else cand.targets_per_min = Number(rateEl.value);
     resolveTiming(cand);
     const bad = checkParams(cand);
+    const minPractice = cand.first_event_min_s + cand.response_window + cand.late_response_window;
+    if (doPractice && !(cand.practice_duration > minPractice))
+      bad.push(`the practice must be longer than ${minPractice} s so it can include targets ` +
+               `(none can come in the first ${cand.first_event_min_s} s or the last ` +
+               `${cand.response_window + cand.late_response_window} s)`);
     if (bad.length) { alert("Please check the settings:\n\n" + bad.join("\n")); return; }
     Object.assign(P, cand);
     distCm = dist;
     pxPerCm = +slider.value / 8.56;
     requestFs();                                     // must happen inside the click
-    runExperiment(subj, document.getElementById("practice").checked);
+    runExperiment(subj, doPractice);
   });
 })();
 </script>

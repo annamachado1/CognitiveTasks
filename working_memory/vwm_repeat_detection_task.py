@@ -4,8 +4,8 @@
 # followed by a blank ISI drawn from a truncated normal distribution.
 # Participants press SPACE when a symbol matches the one two before it.
 # A short practice block (repeated once if performance is low) precedes the
-# test block. The mean ISI, test block length and target rate are set in the
-# start-up dialog (defaults: 2 s, 15 min, 25% of symbols). Data are saved to
+# test block. The practice length, mean ISI, test block length and target rate
+# are set in the start-up dialog (defaults: 45 s, 2 s, 15 min, 25% of symbols). Data are saved to
 # data/<subject>/.
 
 import traceback
@@ -52,7 +52,7 @@ try:
         target_rate_mode="per_presentation",  # or "per_minute"
         target_pct=25.0,              # per_presentation mode: % of symbols that are targets
         targets_per_min=15.0,         # per_minute mode: targets per minute
-        # isi_mean, stream_duration and the target rate above are defaults:
+        # practice_duration, isi_mean, stream_duration and the target rate above are defaults:
         # they can be changed in the start-up dialog for each participant.
         min_repeat_gap=10,
         min_target_gap=1,             # min distance between targets, in symbols; 1 = back-to-back targets allowed
@@ -505,8 +505,8 @@ try:
 
 
     def get_subject_info(p):
-        """Show the start-up dialog. The mean ISI, main task length and target
-        rate entered here replace the defaults in P. The dialog is shown again,
+        """Show the start-up dialog. The practice length, mean ISI, main task
+        length and target rate entered here replace the defaults in P. The dialog is shown again,
         with the entries kept, until the settings pass the parameter checks."""
         rate_key = (f"Targets (% of symbols)"
                     if p["target_rate_mode"] == "per_presentation"
@@ -514,19 +514,23 @@ try:
         info = {
             "Subject Number": 1,
             "Run practice first": True,
+            "Practice length (s)": float(p["practice_duration"]),
             "Mean ISI (s)": float(p["isi_mean"]),
             "Main task length (min)": float(p["stream_duration"]) / 60.0,
             rate_key: target_rate(p),
         }
-        order = ["Subject Number", "Run practice first", "Mean ISI (s)",
+        order = ["Subject Number", "Run practice first", "Practice length (s)",
+                 "Mean ISI (s)",
                  "Main task length (min)", rate_key]
         tips = {
+            "Practice length (s)": "Length of each practice block (it runs a "
+                                   "second time if the hit rate is low)",
             "Mean ISI (s)": f"Blank gap between symbols (SD {p['isi_sd']:g}s)",
             "Main task length (min)": "Length of the test block, not counting practice",
             rate_key: "How often the current symbol matches the one "
                       f"{int(p['target_lag'])} back",
         }
-        defaults = {k: p[k] for k in ("isi_mean", "stream_duration",
+        defaults = {k: p[k] for k in ("practice_duration", "isi_mean", "stream_duration",
                                       "target_pct", "targets_per_min")}
         while True:
             dlg = gui.DlgFromDict(info, title="VWM Repeat Detection Task (centre)",
@@ -535,6 +539,7 @@ try:
                 core.quit()
             try:
                 subj = int(info["Subject Number"])
+                practice_s = float(info["Practice length (s)"])
                 isi_mean = float(info["Mean ISI (s)"])
                 length_min = float(info["Main task length (min)"])
                 rate = float(info[rate_key])
@@ -543,6 +548,7 @@ try:
                 continue
 
             p.update(defaults)
+            p["practice_duration"] = practice_s
             p["isi_mean"] = isi_mean
             p["stream_duration"] = length_min * 60.0
             if p["target_rate_mode"] == "per_presentation":
@@ -551,10 +557,19 @@ try:
                 p["targets_per_min"] = rate
             resolve_timing(p)
             problems = check_params(p)
+            do_practice = bool(info["Run practice first"])
+            min_practice = (p["first_event_min_s"] + p["response_window"]
+                            + p["late_response_window"])
+            if do_practice and practice_s <= min_practice:
+                problems.append(
+                    f"the practice must be longer than {min_practice:g} s so it "
+                    f"can include targets (none can come in the first "
+                    f"{p['first_event_min_s']:g} s or the last "
+                    f"{p['response_window'] + p['late_response_window']:g} s)")
             if problems:
                 show_error_dialog(problems)
                 continue
-            return subj, bool(info["Run practice first"])
+            return subj, do_practice
 
 
     def open_csv(path, header):
