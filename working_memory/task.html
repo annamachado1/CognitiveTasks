@@ -12,8 +12,11 @@
   practice-with-retry logic and output columns.
 
   DOWNLOAD-ONLY VERSION: nothing is sent anywhere. At the end of each run the
-  page offers the data as one zip file (or as separate files), with the same
-  columns as the PsychoPy script's files. It needs no server, so it can be
+  page offers the data as one zip file (or as separate files): trials.csv (one
+  row per symbol shown) and summary.csv (one row per block, with the settings,
+  seed and scores), with the same columns as the PsychoPy script's files. Each
+  run uses a new random sequence; the seed in the summary rebuilds it. Change
+  TASK_VERSION whenever you edit this file. It needs no server, so it can be
   hosted as a static page (e.g. GitHub Pages) and the experimenter's laptop
   can be off.
 
@@ -23,8 +26,6 @@
   - Sequences come from a seeded JavaScript RNG, so subject N gets a
     different (but reproducible) sequence than in PsychoPy.
   - Leaving full screen during a stream ends the task, like Escape in PsychoPy.
-  - Two extra event types: "Focus Lost" / "Focus Regained" (another window or
-    tab took focus mid-stream).
   - The practice length, mean ISI, main task length and target rate are set
     on the start page (as in the PsychoPy dialog). They can be pre-filled from
     the link, e.g. task.html?practice_s=45&isi=2&minutes=15&targets=25
@@ -196,30 +197,23 @@ const P = {
   practice_seed_offset: 100000,
 };
 
-const EVENT_FIELDS = [
-  "datetime", "run_id", "subject", "practice", "seed", "phase",
-  "event_num", "event_type",
-  "presentation_num", "onset_s", "symbol", "nback_symbol",
-  "isi_before_s", "retention_s",
-  "key_name", "press_time_s", "rt_ms", "responded", "late_response",
-  "attributed_to_presentation", "presentations_after_target",
+// One row per symbol shown (see the PsychoPy script for the definitions).
+const TRIAL_FIELDS = [
+  "run_id", "subject", "phase", "trial", "onset_s", "symbol",
+  "is_target", "response", "rt_ms", "outcome", "late_rt_ms", "n_presses",
 ];
-const BLOCK_FIELDS = [
-  "datetime", "run_id", "subject", "practice", "seed", "phase",
-  "planned_duration_s", "isi_mean_s", "target_rate", "target_rate_unit",
-  "stream_duration_s", "n_presentations", "n_frames",
-  "n_targets", "n_hits", "n_misses", "n_late_responses",
-  "n_false_alarms", "n_duplicate_presses", "n_other_keys",
-  "hit_rate", "mean_rt_ms", "median_rt_ms", "mean_late_rt_ms",
-  "hit_rate_h1", "hit_rate_h2", "mean_rt_h1_ms", "mean_rt_h2_ms",
-  "fa_per_min", "time_at_risk_s",
-  "frmrate_measured", "n_dropped_frames", "completed",
+// One row per block (see the PsychoPy script for the definitions).
+const SUMMARY_FIELDS = [
+  "run_id", "subject", "phase", "started", "datetime", "task_version",
+  "seed", "practice_length_s", "isi_mean_s", "planned_duration_s",
+  "target_rate", "target_rate_unit",
+  "n_trials", "n_targets", "n_nontargets",
+  "n_hits", "n_misses", "n_late", "n_false_alarms", "n_correct_rejections",
+  "hit_rate", "fa_rate", "dprime", "criterion",
+  "mean_rt_ms", "median_rt_ms", "completed", "end_reason",
+  "symbol_height_px", "viewing_distance_cm", "frame_rate", "dropped_frames",
 ];
-const SEQUENCE_FIELDS = [
-  "presentation_num", "onset_s", "symbol", "is_target", "nback_symbol",
-  "repeat_lag", "isi_before_s", "isi_after_s", "retention_s",
-];
-const TASK_VERSION = "web-1.1-download";
+const TASK_VERSION = "web-2026-12-03";   // change this whenever you edit the task
 
 class AbortExperiment extends Error {
   constructor(reason) { super(reason); this.reason = reason; }
@@ -242,6 +236,26 @@ function localIso(d = new Date()) {
 const rgb = c => `rgb(${c[0]},${c[1]},${c[2]})`;
 function bisectRight(a, x) { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (x < a[m]) hi = m; else lo = m + 1; } return lo; }
 function bisectLeft(a, x) { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; }
+// Inverse of the standard normal CDF (Acklam's algorithm, error < 1.2e-9).
+function invNorm(p) {
+  const a = [-3.969683028665376e+01, 2.209460984245205e+02, -2.759285104469687e+02, 1.383577518672690e+02, -3.066479806614716e+01, 2.506628277459239e+00];
+  const b = [-5.447609879822406e+01, 1.615858368580409e+02, -1.556989798598866e+02, 6.680131188771972e+01, -1.328068155288572e+01];
+  const c = [-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00, -2.549732539343734e+00, 4.374664141464968e+00, 2.938163982698783e+00];
+  const d = [7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e+00, 3.754408661907416e+00];
+  const lo = 0.02425;
+  const tail = q => (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+  if (p < lo) return tail(Math.sqrt(-2 * Math.log(p)));
+  if (p > 1 - lo) return -tail(Math.sqrt(-2 * Math.log(1 - p)));
+  const q = p - 0.5, r = q * q;
+  return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+}
+// d' and criterion c with the log-linear correction.
+function signalDetection(nHits, nTargets, nFa, nNontargets) {
+  if (!nTargets || !nNontargets) return ["", ""];
+  const zh = invNorm((nHits + 0.5) / (nTargets + 1)), zf = invNorm((nFa + 0.5) / (nNontargets + 1));
+  return [zh - zf, -(zh + zf) / 2];
+}
+function randomSeed() { return crypto.getRandomValues(new Uint32Array(1))[0]; }
 function randomHex8() { const b = new Uint8Array(4); crypto.getRandomValues(b); return [...b].map(x => x.toString(16).padStart(2, "0")).join(""); }
 
 // Seeded RNG (splitmix32) with the draws the sequence builder needs.
@@ -492,10 +506,8 @@ function validateSequence(stream, p) {
 }
 
 // ---- Saving ----
-const Backup = { events: [], blocks: [], sequences: {}, params: null, subject: null, runId: null };
-// This version sends nothing anywhere: the data stay in Backup until they
-// are downloaded at the end of the run.
-const Saver = { send() {}, flushEvents() {} };
+// Nothing is sent anywhere: the data stay here until they are downloaded.
+const Backup = { trials: [], summary: [], subject: null, runId: null };
 
 // ---- Display ----
 const stage = document.getElementById("stage");
@@ -597,7 +609,10 @@ function measureRefresh(nWarm = 10, nFrames = 120) {
 }
 
 // ---- Stream (ported run_stream) ----
-function runStream(stream, duration, phase, logEvent, flushBase) {
+// Every response-key press is credited to one symbol: a target whose response
+// window it falls in (hit), else a target whose late window it falls in (late),
+// else the symbol on screen at the time (a false alarm if it is not a target).
+function runStream(stream, duration, phase) {
   return new Promise(resolve => {
     const sdur = P.symbol_dur, win = P.response_window, lateWin = P.late_response_window;
     const nPres = stream.length;
@@ -606,27 +621,12 @@ function runStream(stream, duration, phase, logEvent, flushBase) {
     const lookback = Math.ceil((win + lateWin) / minSoa(P)) + 1;
     const fd = frameDur(P);
     const wasFullscreen = !!fsElement();
+    stream.forEach(s => { s.presses = 0; s.first_press_rt = null; });
 
-    const eventsLog = [];
-    let eventNum = 0;
-    const emit = ev => {
-      eventNum += 1;
-      ev.event_num = eventNum; ev.phase = phase; ev.datetime = localIso();
-      logEvent(ev); eventsLog.push(ev);
-    };
-    const blankEvent = type => { const ev = {}; EVENT_FIELDS.forEach(k => ev[k] = ""); ev.event_type = type; return ev; };
-    const presentationRow = (s, type) => {
-      const ev = blankEvent(type);
-      ev.presentation_num = s.idx; ev.onset_s = s.onset.toFixed(4); ev.symbol = s.symbol;
-      ev.nback_symbol = s.nback_symbol; ev.isi_before_s = f4(s.isi_before); ev.retention_s = f4(s.retention);
-      return ev;
-    };
-
-    let nHits = 0, nFa = 0, nDup = 0, nOther = 0, nLate = 0, nFrames = 0;
-    const rts = [], lateRts = [], frameIntervals = [];
-    let t0 = null, lastTs = null, lastDrawn = null, drawnKey = null, lastFlush = 0;
+    let nOther = 0, nFrames = 0;
+    const frameIntervals = [];
+    let t0 = null, lastTs = null, lastDrawn = null, drawnKey = null;
     let finished = false;
-
     const clockNow = () => t0 === null ? 0 : (performance.now() - t0) / 1000;
 
     function onKey(e) {
@@ -636,59 +636,29 @@ function runStream(stream, duration, phase, logEvent, flushBase) {
       if (e.key === "Escape") { e.preventDefault(); finish(false, "escape"); return; }
       const tNow = clockNow();
       let tPress = (Number.isFinite(e.timeStamp) && e.timeStamp < 1e11) ? (e.timeStamp - t0) / 1000 : tNow;
-      const name = keyName(e);
-      if (name !== P.response_key) {
-        nOther += 1;
-        const ev = blankEvent("Other Key"); ev.key_name = name; ev.press_time_s = tPress.toFixed(4);
-        emit(ev); return;
-      }
+      if (keyName(e) !== P.response_key) { nOther += 1; return; }
       if (tPress < 0) return;
       if (tPress > tNow + 0.001) tPress = tNow;
 
-      // Hit if inside a target's response window; otherwise late if just after one; otherwise a false alarm.
       const j = bisectRight(onsets, tPress) - 1;
+      if (j < 0) return;
       let hitOn = null, lateOn = null;
       for (let c = j; c > Math.max(-1, j - lookback - 1); c--) {
-        if (c < 0 || c >= nPres) continue;
         const s = stream[c];
         if (!s.is_target) continue;
         const dt = tPress - s.onset;
         if (dt >= 0 && dt <= win) { hitOn = s; break; }
         if (lateOn === null && dt > win && dt <= win + lateWin) lateOn = s;
       }
-      const owner = hitOn || lateOn;
-      if (owner === null) {
-        nFa += 1;
-        const ev = blankEvent("False Alarm"); ev.key_name = P.response_key; ev.press_time_s = tPress.toFixed(4);
-        emit(ev);
-      } else if (owner.responded || owner.late_rt !== null) {
-        nDup += 1;
-        const ev = blankEvent("Duplicate Press"); ev.key_name = P.response_key; ev.press_time_s = tPress.toFixed(4);
-        ev.attributed_to_presentation = owner.idx;
-        emit(ev);
-      } else if (hitOn === null) {
-        const rt = (tPress - lateOn.onset) * 1000;
-        lateOn.late_rt = rt; lateRts.push(rt); nLate += 1;
-        const ev = presentationRow(lateOn, "Late Response");
-        ev.key_name = P.response_key; ev.press_time_s = tPress.toFixed(4); ev.rt_ms = rt.toFixed(1);
-        ev.late_response = 1; ev.attributed_to_presentation = lateOn.idx; ev.presentations_after_target = j - lateOn.idx;
-        emit(ev);
-      } else {
-        hitOn.responded = true;
-        const rt = (tPress - hitOn.onset) * 1000;
-        hitOn.rt = rt; rts.push(rt); nHits += 1;
-        const ev = presentationRow(hitOn, "Hit");
-        ev.key_name = P.response_key; ev.press_time_s = tPress.toFixed(4); ev.rt_ms = rt.toFixed(1);
-        ev.responded = 1; ev.attributed_to_presentation = hitOn.idx; ev.presentations_after_target = j - hitOn.idx;
-        emit(ev);
-      }
+      const owner = hitOn || lateOn || stream[j];
+      owner.presses += 1;
+      const rt = (tPress - owner.onset) * 1000;
+      if (owner === hitOn) { if (!owner.responded) { owner.responded = true; owner.rt = rt; } }
+      else if (owner === lateOn) { if (!owner.responded && owner.late_rt === null) owner.late_rt = rt; }
+      else if (!owner.is_target && owner.first_press_rt === null) owner.first_press_rt = rt;   // false alarm
     }
-    function onBlur() { if (!finished && t0 !== null) { const ev = blankEvent("Focus Lost"); ev.press_time_s = clockNow().toFixed(4); emit(ev); } }
-    function onFocus() { if (!finished && t0 !== null) { const ev = blankEvent("Focus Regained"); ev.press_time_s = clockNow().toFixed(4); emit(ev); } }
 
     window.addEventListener("keydown", onKey);
-    window.addEventListener("blur", onBlur);
-    window.addEventListener("focus", onFocus);
     onFsChange = () => { if (wasFullscreen && !fsElement()) finish(false, "left full screen"); };
 
     function frame(ts) {
@@ -705,7 +675,6 @@ function runStream(stream, duration, phase, logEvent, flushBase) {
       const key = showing ? "s" + i : "b" + i;
       if (key !== drawnKey) { paint(showing ? { mode: "symbol", symbol: cur.symbol } : { mode: "isi" }); drawnKey = key; }
       lastDrawn = i;
-      if (!showing && t - lastFlush > 10) { lastFlush = t; Saver.flushEvents(flushBase); }
       requestAnimationFrame(frame);
     }
 
@@ -713,59 +682,38 @@ function runStream(stream, duration, phase, logEvent, flushBase) {
       if (finished) return;
       finished = true;
       window.removeEventListener("keydown", onKey);
-      window.removeEventListener("blur", onBlur);
-      window.removeEventListener("focus", onFocus);
       onFsChange = null;
 
       const elapsed = clockNow();
       const shown = lastDrawn !== null ? lastDrawn + 1 : 0;
-      const shownStream = stream.slice(0, shown);
-
-      let nTargets = 0, nMisses = 0;
-      for (const s of shownStream) {
-        if (!s.is_target) continue;
-        nTargets += 1;
-        if (!s.responded) {
-          nMisses += 1;
-          const ev = presentationRow(s, "Miss");
-          ev.responded = 0; ev.late_response = s.late_rt !== null ? 1 : 0;
-          emit(ev);
-        }
+      const rows = [], rts = [];
+      let nTargets = 0, nHits = 0, nLate = 0, nFa = 0, nCr = 0;
+      for (const s of stream.slice(0, shown)) {
+        let outcome, rt = null;
+        if (s.is_target) {
+          nTargets += 1;
+          if (s.responded) { outcome = "hit"; rt = s.rt; nHits += 1; rts.push(s.rt); }
+          else { outcome = "miss"; if (s.late_rt !== null) nLate += 1; }
+        } else if (s.first_press_rt !== null) { outcome = "false_alarm"; rt = s.first_press_rt; nFa += 1; }
+        else { outcome = "correct_rejection"; nCr += 1; }
+        rows.push({
+          trial: s.idx + 1, onset_s: s.onset.toFixed(4), symbol: s.symbol, is_target: s.is_target ? 1 : 0,
+          response: (outcome === "hit" || outcome === "false_alarm") ? 1 : 0,
+          rt_ms: fmtOr(rt, 1), outcome,
+          late_rt_ms: outcome === "miss" ? fmtOr(s.late_rt, 1) : "",
+          n_presses: s.presses,
+        });
       }
-
-      let covered = 0, reach = 0;
-      for (const s of shownStream) {
-        if (!s.is_target) continue;
-        const a = Math.max(s.onset, reach), b = Math.min(s.onset + win + lateWin, elapsed);
-        if (b > a) covered += b - a;
-        reach = Math.max(reach, b);
-      }
-
-      const endEv = blankEvent(completed ? "Stream End" : "Stream Aborted");
-      endEv.press_time_s = elapsed.toFixed(4);
-      emit(endEv);
-
-      const thresh = fd + 0.004;
-      const nDropped = frameIntervals.filter(x => x > thresh).length;
-
-      const half = elapsed ? elapsed / 2 : 0;
-      const tH1 = shownStream.filter(s => s.is_target && s.onset < half);
-      const tH2 = shownStream.filter(s => s.is_target && s.onset >= half);
-      const hr = ts => ts.length ? ts.filter(x => x.responded).length / ts.length : "";
-      const rtH1 = tH1.filter(x => x.rt !== null).map(x => x.rt);
-      const rtH2 = tH2.filter(x => x.rt !== null).map(x => x.rt);
-
+      const nNontargets = shown - nTargets;
+      const [dprime, criterion] = signalDetection(nHits, nTargets, nFa, nNontargets);
       resolve({
-        phase, elapsed, n_presentations: shown,
-        hit_rate_h1: hr(tH1), hit_rate_h2: hr(tH2),
-        mean_rt_h1: rtH1.length ? mean(rtH1) : "", mean_rt_h2: rtH2.length ? mean(rtH2) : "",
-        n_frames: nFrames, n_targets: nTargets, n_hits: nHits, n_misses: nMisses, n_late: nLate,
-        n_fa: nFa, n_dup: nDup, n_other: nOther,
-        hit_rate: nTargets ? nHits / nTargets : "",
+        phase, completed, abort_reason: abortReason, end_reason: completed ? "completed" : abortReason, rows,
+        n_trials: shown, n_targets: nTargets, n_nontargets: nNontargets,
+        n_hits: nHits, n_misses: nTargets - nHits, n_late: nLate, n_fa: nFa, n_cr: nCr,
+        hit_rate: nTargets ? nHits / nTargets : "", fa_rate: nNontargets ? nFa / nNontargets : "",
+        dprime, criterion,
         mean_rt: rts.length ? mean(rts) : "", median_rt: rts.length ? median(rts) : "",
-        mean_late_rt: lateRts.length ? mean(lateRts) : "",
-        time_at_risk: Math.max(0, elapsed - covered),
-        n_dropped: nDropped, completed, abort_reason: abortReason,
+        n_dropped: frameIntervals.filter(x => x > fd + 0.004).length,
       });
     }
 
@@ -799,41 +747,16 @@ async function runExperiment(subj, doPractice) {
   P.keyboard_backend = "browser keydown (event.timeStamp)";
   console.log("timing at the measured refresh rate", timingSummary(P));
 
-  const seed = subj;
+  // A new random sequence every run, not tied to the subject number. Each
+  // block's seed is saved in the summary, so any block can be rebuilt.
+  const seed = randomSeed();
   const rng = makeRng(seed);
   const runId = randomHex8();
-  const base = { subject: subj, run_id: runId };
   Backup.subject = subj; Backup.runId = runId;
 
-  const dpr = window.devicePixelRatio || 1;
-  const params = {
-    run_id: runId, subject: subj, seed,
-    started: localIso(),
-    monitor: {
-      width_cm: +(screen.width / pxPerCm).toFixed(2),
-      distance_cm: distCm,
-      size_pix: [Math.round(screen.width * dpr), Math.round(screen.height * dpr)],
-      size_css_px: [screen.width, screen.height],
-      device_pixel_ratio: dpr,
-      px_per_cm_css: +pxPerCm.toFixed(3),
-      calibration: "credit card (8.56 cm)",
-      symbol_height_px_css: +symbolPx.toFixed(2),
-    },
-    frmrate_measured: P.frmrate_measured,
-    versions: { task: TASK_VERSION, platform: "browser", user_agent: navigator.userAgent },
-    params: JSON.parse(JSON.stringify(P)),
-    timing: timingSummary(P),
-    derived_timing: {
-      soa_mean_s: soaOf(P), soa_min_s: minSoa(P), soa_max_s: maxSoa(P),
-      retention_interval_mean_s: retentionInterval(P),
-      symbols_per_min: 60 / soaOf(P),
-      n_presentations_approx: Math.floor(P.stream_duration / soaOf(P)),
-      min_target_gap_presentations: minGapPresentations(P),
-      no_repeat_window: noRepeatWindow(P),
-    },
-  };
-  Backup.params = params;
-  Saver.send({ ...base, kind: "params", json: params });
+  const started = localIso();
+  // Rendered symbol height in physical screen pixels (CSS px x device pixel ratio).
+  const symbolDevicePx = symbolPx * (window.devicePixelRatio || 1);
 
   const instr =
     "Visual Working Memory: Repeat Detection\n\n" +
@@ -844,22 +767,19 @@ async function runExperiment(subj, doPractice) {
     "Respond as quickly as you can.\n\n" +
     "Press any key to begin.";
 
-  let instrSecs = 0, expStart = performance.now(), endReason = "completed", testResult = null;
+  let endReason = "completed", testResult = null;
   try {
-    const t = performance.now();
     await showText(instr);
-    instrSecs = (performance.now() - t) / 1000;
-    expStart = performance.now();
 
     const phases = [];
     if (doPractice)
       for (let k = 0; k < Math.max(1, P.practice_max_runs); k++)
-        phases.push(["practice", P.practice_duration, makeRng(seed + P.practice_seed_offset + k)]);
-    phases.push(["test", P.stream_duration, rng]);
+        phases.push(["practice", P.practice_duration, makeRng(seed + P.practice_seed_offset + k), seed + P.practice_seed_offset + k]);
+    phases.push(["test", P.stream_duration, rng, seed]);
 
     let practiceDone = 0;
     const nPracticeTotal = phases.filter(x => x[0] === "practice").length;
-    for (const [phase, duration, prng] of phases) {
+    for (const [phase, duration, prng, blockSeed] of phases) {
       if (phase === "practice") {
         if (practiceDone >= nPracticeTotal) continue;
         practiceDone += 1;
@@ -869,36 +789,26 @@ async function runExperiment(subj, doPractice) {
       const problems = validateSequence(stream, P);
       if (problems.length) console.warn("SEQUENCE WARNINGS", problems);
 
-      const seqRows = stream.map(s => [s.idx, s.onset.toFixed(4), s.symbol, s.is_target ? 1 : 0, s.nback_symbol,
-        s.repeat_lag, f4(s.isi_before), f4(s.isi_after), f4(s.retention)]);
-      Backup.sequences[label] = seqRows;
-      Saver.send({ ...base, kind: "sequence", phase: label, rows: seqRows });
-
       await showText(phase === "practice"
         ? `Practice: about ${durationText(P.practice_duration)}.\n\nPress any key to start.`
         : `Now the main task: ${durationText(P.stream_duration)} without a break.\n\nPress any key to start.`);
       if (!fsElement()) await sleep(800);           // a key press re-entered full screen; let it settle
 
-      const logEvent = ev => {
-        ev.run_id = runId; ev.subject = subj; ev.practice = phase === "practice" ? 1 : 0; ev.seed = seed;
-        const row = EVENT_FIELDS.map(k => ev[k] ?? "");
-        Backup.events.push(row);
-      };
-
-      const r = await runStream(stream, duration, label, logEvent, base);
-      Saver.flushEvents(base);
-      const blockRow = [
-        localIso(), runId, subj, phase === "practice" ? 1 : 0, seed, label,
-        duration.toFixed(3), P.isi_mean.toFixed(4), String(targetRate(P)), targetRateUnit(P),
-        r.elapsed.toFixed(3), r.n_presentations, r.n_frames, r.n_targets,
-        r.n_hits, r.n_misses, r.n_late, r.n_fa, r.n_dup, r.n_other,
-        fmtOr(r.hit_rate, 4), fmtOr(r.mean_rt, 1), fmtOr(r.median_rt, 1), fmtOr(r.mean_late_rt, 1),
-        fmtOr(r.hit_rate_h1, 4), fmtOr(r.hit_rate_h2, 4), fmtOr(r.mean_rt_h1, 1), fmtOr(r.mean_rt_h2, 1),
-        r.elapsed > 0 ? (r.n_fa / (r.elapsed / 60)).toFixed(2) : "",
-        r.time_at_risk.toFixed(3), P.frmrate_measured.toFixed(3), r.n_dropped, r.completed ? 1 : 0,
-      ];
-      Backup.blocks.push(blockRow);
-      Saver.send({ ...base, kind: "blocks", rows: [blockRow] });
+      const r = await runStream(stream, duration, label);
+      for (const row of r.rows) {
+        Object.assign(row, { run_id: runId, subject: subj, phase: label });
+        Backup.trials.push(TRIAL_FIELDS.map(k => row[k] ?? ""));
+      }
+      Backup.summary.push([
+        runId, subj, label, started, localIso(), TASK_VERSION,
+        blockSeed, doPractice ? String(P.practice_duration) : "",
+        P.isi_mean.toFixed(4), duration.toFixed(3), String(targetRate(P)), targetRateUnit(P),
+        r.n_trials, r.n_targets, r.n_nontargets,
+        r.n_hits, r.n_misses, r.n_late, r.n_fa, r.n_cr,
+        fmtOr(r.hit_rate, 4), fmtOr(r.fa_rate, 4), fmtOr(r.dprime, 3), fmtOr(r.criterion, 3),
+        fmtOr(r.mean_rt, 1), fmtOr(r.median_rt, 1), r.completed ? 1 : 0, r.end_reason,
+        symbolDevicePx.toFixed(1), String(distCm), P.frmrate_measured.toFixed(2), r.n_dropped,
+      ]);
 
       if (phase === "test") testResult = r;
       if (!r.completed) throw new AbortExperiment(r.abort_reason);
@@ -925,11 +835,6 @@ async function runExperiment(subj, doPractice) {
     if (!(e instanceof AbortExperiment)) console.error(e);
   }
 
-  params.instruction_screen_secs = +instrSecs.toFixed(3);
-  params.experiment_secs = +((performance.now() - expStart) / 1000).toFixed(3);
-  params.ended = localIso();
-  params.end_reason = endReason;
-  Saver.send({ ...base, kind: "params", json: params });
   running = false;
 
   stage.classList.remove("on");
@@ -1003,11 +908,8 @@ function offerDownloads() {
   const s = Backup.subject, id = Backup.runId, box = document.getElementById("downloads");
   if (!id) return;
   const files = [
-    [`VWMcentre_s${s}_${id}_events.csv`, csvText(EVENT_FIELDS, Backup.events), "text/csv"],
-    [`VWMcentre_s${s}_${id}_blocks.csv`, csvText(BLOCK_FIELDS, Backup.blocks), "text/csv"],
-    [`VWMcentre_s${s}_${id}_params.json`, JSON.stringify(Backup.params, null, 2), "application/json"],
-    ...Object.entries(Backup.sequences).map(([ph, rows]) =>
-      [`VWMcentre_s${s}_${id}_${ph}_sequence.csv`, csvText(SEQUENCE_FIELDS, rows), "text/csv"]),
+    [`VWMcentre_s${s}_${id}_trials.csv`, csvText(TRIAL_FIELDS, Backup.trials), "text/csv"],
+    [`VWMcentre_s${s}_${id}_summary.csv`, csvText(SUMMARY_FIELDS, Backup.summary), "text/csv"],
   ];
   awaitingDownload = true;
   const savedNote = document.createElement("p");

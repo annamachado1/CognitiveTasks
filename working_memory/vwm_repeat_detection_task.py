@@ -6,7 +6,11 @@
 # A short practice block (repeated once if performance is low) precedes the
 # test block. The practice length, mean ISI, test block length and target rate
 # are set in the start-up dialog (defaults: 45 s, 2 s, 15 min, 25% of symbols). Data are saved to
-# data/<subject>/.
+# data/<subject>/ as two files, with every run added to the same two:
+# <prefix>_s<N>_trials.csv (one row per symbol shown) and <prefix>_s<N>_summary.csv
+# (one row per block, with the settings, seed and scores). Each run uses a new
+# random sequence; the seed in the summary rebuilds it. Change TASK_VERSION
+# whenever you edit this script, so the data say which version produced them.
 
 import traceback
 import sys
@@ -110,26 +114,31 @@ try:
     # ---- Data files ----
     DATA_DIR = "data"
     FILE_PREFIX = "VWMcentre"
+    TASK_VERSION = "psychopy-2026-12-03"   # change this whenever you edit the task
 
-    EVENT_FIELDS = [
-        "datetime", "run_id", "subject", "practice", "seed", "phase",
-        "event_num", "event_type",
-        "presentation_num", "onset_s", "symbol", "nback_symbol",
-        "isi_before_s", "retention_s",
-        "key_name", "press_time_s", "rt_ms", "responded", "late_response",
-        "attributed_to_presentation", "presentations_after_target",
+    # One row per symbol shown. trial counts from 1 within each block; onset_s
+    # is from the start of the block. response = pressed during this symbol's
+    # response window (or, for a non-target, while it was the latest symbol);
+    # rt_ms is the first such press. late_rt_ms: a target pressed too late.
+    # n_presses: all response-key presses credited to this symbol.
+    TRIAL_FIELDS = [
+        "run_id", "subject", "phase", "trial", "onset_s", "symbol",
+        "is_target", "response", "rt_ms", "outcome", "late_rt_ms", "n_presses",
     ]
 
-    BLOCK_FIELDS = [
-        "datetime", "run_id", "subject", "practice", "seed", "phase",
-        "planned_duration_s", "isi_mean_s", "target_rate", "target_rate_unit",
-        "stream_duration_s", "n_presentations", "n_frames",
-        "n_targets", "n_hits", "n_misses", "n_late_responses",
-        "n_false_alarms", "n_duplicate_presses", "n_other_keys",
-        "hit_rate", "mean_rt_ms", "median_rt_ms", "mean_late_rt_ms",
-        "hit_rate_h1", "hit_rate_h2", "mean_rt_h1_ms", "mean_rt_h2_ms",
-        "fa_per_min", "time_at_risk_s",
-        "frmrate_measured", "n_dropped_frames", "completed",
+    # One row per block. seed = the seed that generated this block's sequence.
+    # Rates and d'/criterion use the log-linear correction (add 0.5 to each
+    # count and 1 to each number of trials). end_reason: completed, escape,
+    # left full screen (browser) or error. frame_rate / dropped_frames: timing check.
+    SUMMARY_FIELDS = [
+        "run_id", "subject", "phase", "started", "datetime", "task_version",
+        "seed", "practice_length_s", "isi_mean_s", "planned_duration_s",
+        "target_rate", "target_rate_unit",
+        "n_trials", "n_targets", "n_nontargets",
+        "n_hits", "n_misses", "n_late", "n_false_alarms", "n_correct_rejections",
+        "hit_rate", "fa_rate", "dprime", "criterion",
+        "mean_rt_ms", "median_rt_ms", "completed", "end_reason",
+        "symbol_height_px", "viewing_distance_cm", "frame_rate", "dropped_frames",
     ]
 
 
@@ -142,10 +151,15 @@ try:
         return [(c / 127.5) - 1 for c in rgb]
 
 
-    def blank_event(event_type):
-        ev = {k: "" for k in EVENT_FIELDS}
-        ev["event_type"] = event_type
-        return ev
+    def signal_detection(n_hits, n_targets, n_fa, n_nontargets):
+        """d' and criterion c with the log-linear correction."""
+        from statistics import NormalDist
+        if not n_targets or not n_nontargets:
+            return "", ""
+        z = NormalDist().inv_cdf
+        zh = z((n_hits + 0.5) / (n_targets + 1))
+        zf = z((n_fa + 0.5) / (n_nontargets + 1))
+        return zh - zf, -(zh + zf) / 2
 
 
     def soa_of(p):
@@ -590,59 +604,15 @@ try:
 
 
     def make_writers(subj):
-        ev_file, ev_writer = open_csv(data_path(subj, f"s{subj}_events.csv"),
-                                      EVENT_FIELDS)
-        bk_file, bk_writer = open_csv(data_path(subj, f"s{subj}_blocks.csv"),
-                                      BLOCK_FIELDS)
-        return ev_file, ev_writer, bk_file, bk_writer
+        tr_file, tr_writer = open_csv(data_path(subj, f"s{subj}_trials.csv"),
+                                      TRIAL_FIELDS)
+        sm_file, sm_writer = open_csv(data_path(subj, f"s{subj}_summary.csv"),
+                                      SUMMARY_FIELDS)
+        return tr_file, tr_writer, sm_file, sm_writer
 
 
-    def fmt_s(x):
-        return "" if x is None else f"{x:.4f}"
-
-
-    def write_stream_record(subj, run_id, phase, stream):
-        fname = data_path(subj, f"s{subj}_{run_id}_{phase}_sequence.csv")
-        with open(fname, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["presentation_num", "onset_s", "symbol", "is_target",
-                        "nback_symbol", "repeat_lag", "isi_before_s",
-                        "isi_after_s", "retention_s"])
-            for s in stream:
-                w.writerow([s["idx"], f'{s["onset"]:.4f}', s["symbol"],
-                            int(s["is_target"]), s["nback_symbol"],
-                            s["repeat_lag"], fmt_s(s["isi_before"]),
-                            fmt_s(s["isi_after"]), fmt_s(s["retention"])])
-
-
-    def write_sidecar(subj, seed, run_id, mon_info, frmrate):
-        payload = dict(
-            run_id=run_id, subject=subj, seed=int(seed),
-            started=datetime.now().isoformat(timespec="milliseconds"),
-            monitor=mon_info, frmrate_measured=frmrate,
-            versions=dict(python=sys.version.split()[0], numpy=np.__version__,
-                          platform=platform.platform()),
-            params={k: (list(v) if isinstance(v, tuple) else v) for k, v in P.items()},
-            timing=timing_summary(P),
-            derived_timing=dict(
-                soa_mean_s=soa_of(P),
-                soa_min_s=min_soa(P),
-                soa_max_s=max_soa(P),
-                retention_interval_mean_s=retention_interval(P),
-                symbols_per_min=60.0 / soa_of(P),
-                n_presentations_approx=int(P["stream_duration"] // soa_of(P)),
-                min_target_gap_presentations=min_gap_presentations(P),
-                no_repeat_window=no_repeat_window(P),
-            ),
-        )
-        try:
-            from psychopy import __version__ as psychopy_version
-            payload["versions"]["psychopy"] = psychopy_version
-        except Exception:
-            pass
-        fname = data_path(subj, f"s{subj}_{run_id}_params.json")
-        with open(fname, "w") as f:
-            json.dump(payload, f, indent=2, default=str)
+    def fmt(x, d):
+        return "" if x is None or x == "" else f"{x:.{d}f}"
 
 
     def build_stimuli(win, p):
@@ -661,8 +631,12 @@ try:
 
 
     # ---- Stream ----
-    def run_stream(win, kb, stim, p, stream, duration, phase, log_event,
-                   out=None):
+    def run_stream(win, kb, stim, p, stream, duration, phase):
+        """Show one block. Every response-key press is credited to one symbol:
+        a target whose response window it falls in (hit), else a target whose
+        late window it falls in (late), else the symbol on screen at the time
+        (a false alarm if that symbol is not a target). Returns the trial rows
+        and summary counts."""
         sym_stim, dot_stim, mask_stim, text = stim
         sdur = p["symbol_dur"]
         window = p["response_window"]
@@ -671,32 +645,12 @@ try:
         onsets = [s["onset"] for s in stream]
         stream_end = stream[-1]["end"] if stream else 0.0
         lookback = int(np.ceil((window + late_win) / min_soa(p))) + 1
+        for s in stream:
+            s["presses"] = 0
+            s["first_press_rt"] = None
 
-        events_log = []
-        event_counter = [0]
-
-        def emit(ev):
-            event_counter[0] += 1
-            ev["event_num"] = event_counter[0]
-            ev["phase"] = phase
-            ev["datetime"] = datetime.now().isoformat(timespec="milliseconds")
-            log_event(ev)
-            events_log.append(ev)
-
-        def presentation_row(s, etype):
-            ev = blank_event(etype)
-            ev["presentation_num"] = s["idx"]
-            ev["onset_s"] = f'{s["onset"]:.4f}'
-            ev["symbol"] = s["symbol"]
-            ev["nback_symbol"] = s["nback_symbol"]
-            ev["isi_before_s"] = fmt_s(s["isi_before"])
-            ev["retention_s"] = fmt_s(s["retention"])
-            return ev
-
-        n_hits = n_fa = n_dup = n_other = n_late = 0
+        n_other = n_input_errors = 0
         n_frames = 0
-        rts = []
-        late_rts = []
 
         kb.clearEvents()
         win.frameIntervals = []
@@ -705,16 +659,16 @@ try:
         seen_presses = set()
 
         def guarded(fn):
+            nonlocal n_input_errors
             try:
                 return fn()
             except AttributeError as e:
                 if not is_pyglet_mac_glitch(e):
                     raise
-                ev = blank_event("Input Error")
-                ev["press_time_s"] = f"{clock.getTime():.4f}"
-                emit(ev)
+                n_input_errors += 1
                 return []
         completed = False
+        end_reason = "error"
         last_drawn = None
         loaded_symbol = None
 
@@ -739,6 +693,7 @@ try:
                     if p["show_placeholder"]:
                         dot_stim.draw()
                 guarded(win.flip)
+                last_drawn = i
 
                 keys = guarded(lambda: kb.getKeys(waitRelease=False))
                 for k in keys:
@@ -751,10 +706,6 @@ try:
                         raise AbortExperiment()
                     if k.name != p["response_key"]:
                         n_other += 1
-                        ev = blank_event("Other Key")
-                        ev["key_name"] = k.name
-                        ev["press_time_s"] = f"{clock.getTime():.4f}"
-                        emit(ev)
                         continue
 
                     t_now = clock.getTime()
@@ -765,13 +716,11 @@ try:
                             or t_press > t_now + 0.001):
                         t_press = t_now
 
-                    # Hit if inside a target's response window; otherwise late if just
-                    # after one; otherwise a false alarm.
                     j = bisect.bisect_right(onsets, t_press) - 1
+                    if j < 0:
+                        continue
                     hit_on = late_on = None
                     for cand in range(j, max(-1, j - lookback - 1), -1):
-                        if cand < 0 or cand >= n_pres:
-                            continue
                         s = stream[cand]
                         if not s["is_target"]:
                             continue
@@ -781,82 +730,57 @@ try:
                             break
                         if late_on is None and window < dt <= window + late_win:
                             late_on = s
-                    owner = hit_on or late_on
-
-                    if owner is None:
-                        n_fa += 1
-                        ev = blank_event("False Alarm")
-                        ev["key_name"] = p["response_key"]
-                        ev["press_time_s"] = f"{t_press:.4f}"
-                        emit(ev)
-                    elif owner["responded"] or owner["late_rt"] is not None:
-                        n_dup += 1
-                        ev = blank_event("Duplicate Press")
-                        ev["key_name"] = p["response_key"]
-                        ev["press_time_s"] = f"{t_press:.4f}"
-                        ev["attributed_to_presentation"] = owner["idx"]
-                        emit(ev)
-                    elif hit_on is None:
-                        rt = (t_press - late_on["onset"]) * 1000.0
-                        late_on["late_rt"] = rt
-                        late_rts.append(rt)
-                        n_late += 1
-                        ev = presentation_row(late_on, "Late Response")
-                        ev["key_name"] = p["response_key"]
-                        ev["press_time_s"] = f"{t_press:.4f}"
-                        ev["rt_ms"] = f"{rt:.1f}"
-                        ev["late_response"] = 1
-                        ev["attributed_to_presentation"] = late_on["idx"]
-                        ev["presentations_after_target"] = j - late_on["idx"]
-                        emit(ev)
-                    else:
-                        hit_on["responded"] = True
-                        rt = (t_press - hit_on["onset"]) * 1000.0
-                        hit_on["rt"] = rt
-                        rts.append(rt)
-                        n_hits += 1
-                        ev = presentation_row(hit_on, "Hit")
-                        ev["key_name"] = p["response_key"]
-                        ev["press_time_s"] = f"{t_press:.4f}"
-                        ev["rt_ms"] = f"{rt:.1f}"
-                        ev["responded"] = 1
-                        ev["attributed_to_presentation"] = hit_on["idx"]
-                        ev["presentations_after_target"] = j - hit_on["idx"]
-                        emit(ev)
-
-                last_drawn = i
+                    owner = hit_on or late_on or stream[j]
+                    owner["presses"] += 1
+                    rt = (t_press - owner["onset"]) * 1000.0
+                    if owner is hit_on:
+                        if not owner["responded"]:
+                            owner["responded"] = True
+                            owner["rt"] = rt
+                    elif owner is late_on:
+                        if not owner["responded"] and owner["late_rt"] is None:
+                            owner["late_rt"] = rt
+                    elif not owner["is_target"] and owner["first_press_rt"] is None:
+                        owner["first_press_rt"] = rt     # false alarm
 
             completed = True
+            end_reason = "completed"
+
+        except AbortExperiment:
+            end_reason = "escape"
+            raise
 
         finally:
             elapsed = clock.getTime()
             shown = (last_drawn + 1) if last_drawn is not None else 0
 
-            n_targets = 0
-            n_misses = 0
-            for s in stream[:shown]:
-                if not s["is_target"]:
-                    continue
-                n_targets += 1
-                if not s["responded"]:
-                    n_misses += 1
-                    ev = presentation_row(s, "Miss")
-                    ev["responded"] = 0
-                    ev["late_response"] = int(s["late_rt"] is not None)
-                    emit(ev)
-
-            covered, reach = 0.0, 0.0
+            rows, rts = [], []
+            c = dict(n_targets=0, n_hits=0, n_late=0, n_fa=0, n_cr=0)
             for s in stream[:shown]:
                 if s["is_target"]:
-                    a = max(s["onset"], reach)
-                    b = min(s["onset"] + window + late_win, elapsed)
-                    if b > a:
-                        covered += b - a
-                    reach = max(reach, b)
-
-            ev = blank_event("Stream End" if completed else "Stream Aborted")
-            ev["press_time_s"] = f"{elapsed:.4f}"
-            emit(ev)
+                    c["n_targets"] += 1
+                    if s["responded"]:
+                        outcome, rt = "hit", s["rt"]
+                        c["n_hits"] += 1
+                        rts.append(s["rt"])
+                    else:
+                        outcome, rt = "miss", None
+                        c["n_late"] += s["late_rt"] is not None
+                else:
+                    if s["first_press_rt"] is not None:
+                        outcome, rt = "false_alarm", s["first_press_rt"]
+                        c["n_fa"] += 1
+                    else:
+                        outcome, rt = "correct_rejection", None
+                        c["n_cr"] += 1
+                rows.append(dict(
+                    trial=s["idx"] + 1, onset_s=fmt(s["onset"], 4),
+                    symbol=s["symbol"], is_target=int(s["is_target"]),
+                    response=int(outcome in ("hit", "false_alarm")),
+                    rt_ms=fmt(rt, 1), outcome=outcome,
+                    late_rt_ms=fmt(s["late_rt"] if outcome == "miss" else None, 1),
+                    n_presses=s["presses"],
+                ))
 
             try:
                 thresh = getattr(win, "refreshThreshold", None) or \
@@ -865,33 +789,30 @@ try:
             except Exception:
                 n_dropped = ""
 
-            half = elapsed / 2.0 if elapsed else 0.0
-            t_h1 = [s for s in stream[:shown] if s["is_target"] and s["onset"] < half]
-            t_h2 = [s for s in stream[:shown] if s["is_target"] and s["onset"] >= half]
-            def _hr(ts):
-                return (sum(1 for x in ts if x["responded"]) / len(ts)) if ts else ""
-            rt_h1 = [x["rt"] for x in t_h1 if x["rt"] is not None]
-            rt_h2 = [x["rt"] for x in t_h2 if x["rt"] is not None]
-
+            n_nontargets = shown - c["n_targets"]
+            dprime, criterion = signal_detection(c["n_hits"], c["n_targets"],
+                                                 c["n_fa"], n_nontargets)
             summary = dict(
-                phase=phase, elapsed=elapsed, n_presentations=shown,
-                hit_rate_h1=_hr(t_h1), hit_rate_h2=_hr(t_h2),
-                mean_rt_h1=(float(np.mean(rt_h1)) if rt_h1 else ""),
-                mean_rt_h2=(float(np.mean(rt_h2)) if rt_h2 else ""),
-                n_frames=n_frames, n_targets=n_targets, n_hits=n_hits,
-                n_misses=n_misses, n_late=n_late,
-                n_fa=n_fa, n_dup=n_dup, n_other=n_other,
-                hit_rate=(n_hits / n_targets) if n_targets else "",
+                phase=phase, completed=completed, end_reason=end_reason, rows=rows,
+                n_trials=shown, n_targets=c["n_targets"],
+                n_nontargets=n_nontargets, n_hits=c["n_hits"],
+                n_misses=c["n_targets"] - c["n_hits"], n_late=c["n_late"],
+                n_fa=c["n_fa"], n_cr=c["n_cr"],
+                hit_rate=(c["n_hits"] / c["n_targets"]) if c["n_targets"] else "",
+                fa_rate=(c["n_fa"] / n_nontargets) if n_nontargets else "",
+                dprime=dprime, criterion=criterion,
                 mean_rt=(float(np.mean(rts)) if rts else ""),
                 median_rt=(float(np.median(rts)) if rts else ""),
-                mean_late_rt=(float(np.mean(late_rts)) if late_rts else ""),
-                time_at_risk=max(0.0, elapsed - covered),
-                n_dropped=n_dropped, completed=completed, events=events_log,
+                n_dropped=n_dropped,
             )
-            if out is not None:
-                out.update(summary)
+            # handed back even if the block was aborted or crashed
+            stream_result_holder.clear()
+            stream_result_holder.update(summary)
 
         return summary
+
+
+    stream_result_holder = {}
 
 
     def performance_text(result):
@@ -946,10 +867,12 @@ try:
             print("---------------------------\n")
             sys.exit(1)
 
-        # Mean ISI, main task length and target rate are set in the dialog.
+        # Practice length, mean ISI, main task length and target rate are set in the dialog.
         subj, do_practice = get_subject_info(P)
         print_timing(P)
-        seed = subj
+        # A new random sequence every run, not tied to the subject number.
+        # Each block's seed is saved in the summary, so any block can be rebuilt.
+        seed = int(np.random.SeedSequence().entropy % (2 ** 32))
         rng = np.random.default_rng(seed)
         run_id = uuid.uuid4().hex[:8]
 
@@ -981,12 +904,11 @@ try:
         win.recordFrameIntervals = True
         win.refreshThreshold = (1.0 / P["frmrate_measured"]) + 0.004
 
-        mon_info = dict(size_pix=list(win.size))
-        write_sidecar(subj, seed, run_id, mon_info, P["frmrate_measured"])
+        started = datetime.now().isoformat(timespec="milliseconds")
 
         stim = build_stimuli(win, P)
         text = stim[3]
-        ev_file, ev_writer, bk_file, bk_writer = make_writers(subj)
+        tr_file, tr_writer, sm_file, sm_writer = make_writers(subj)
 
         instr = (
             "Visual Working Memory: Repeat Detection\n\n"
@@ -998,24 +920,21 @@ try:
             "Press any key to begin."
         )
 
-        instr_clock = core.Clock()
-        show_text(win, text, instr)
-        instr_secs = instr_clock.getTime()
-
-        exp_start = core.getTime()
         try:
+            show_text(win, text, instr)
+
             phases = []
             if do_practice:
                 for k in range(max(1, int(P["practice_max_runs"]))):
+                    pseed = seed + P["practice_seed_offset"] + k
                     phases.append(("practice", P["practice_duration"],
-                                   np.random.default_rng(
-                                       seed + P["practice_seed_offset"] + k)))
-            phases.append(("test", P["stream_duration"], rng))
+                                   np.random.default_rng(pseed), pseed))
+            phases.append(("test", P["stream_duration"], rng, seed))
 
             practice_done = 0
             test_result = None
             n_practice_total = sum(1 for x in phases if x[0] == "practice")
-            for phase, duration, prng in phases:
+            for phase, duration, prng, block_seed in phases:
                 if phase == "practice":
                     if practice_done >= n_practice_total:
                         continue
@@ -1027,7 +946,6 @@ try:
                     print("--- SEQUENCE WARNINGS ---")
                     for x in problems:
                         print("   ", x)
-                write_stream_record(subj, run_id, label, stream)
 
                 if phase == "practice":
                     show_text(win, text,
@@ -1039,58 +957,40 @@ try:
                               "without a break.\n\n"
                               "Press any key to start.")
 
-                def log_event(ev, _phase=phase):
-                    ev["run_id"] = run_id
-                    ev["subject"] = subj
-                    ev["practice"] = int(_phase == "practice")
-                    ev["seed"] = seed
-                    ev_writer.writerow([ev.get(k, "") for k in EVENT_FIELDS])
-                    ev_file.flush()
-
-                result = {}
+                stream_result_holder.clear()
                 try:
-                    run_stream(win, kb, stim, P, stream, duration, label,
-                               log_event, out=result)
+                    run_stream(win, kb, stim, P, stream, duration, label)
                 finally:
-                    if result:
-                        bk_writer.writerow([
+                    r = dict(stream_result_holder)
+                    if r:
+                        for row in r["rows"]:
+                            row.update(run_id=run_id, subject=subj, phase=label)
+                            tr_writer.writerow([row[k] for k in TRIAL_FIELDS])
+                        tr_file.flush()
+                        sm_writer.writerow([
+                            run_id, subj, label, started,
                             datetime.now().isoformat(timespec="milliseconds"),
-                            run_id, subj, int(phase == "practice"), seed, label,
-                            f'{duration:.3f}', f'{P["isi_mean"]:.4f}',
-                            f'{target_rate(P):g}', target_rate_unit(P),
-                            f'{result["elapsed"]:.3f}', result["n_presentations"],
-                            result["n_frames"], result["n_targets"],
-                            result["n_hits"], result["n_misses"], result["n_late"],
-                            result["n_fa"], result["n_dup"], result["n_other"],
-                            (f'{result["hit_rate"]:.4f}'
-                             if result["hit_rate"] != "" else ""),
-                            (f'{result["mean_rt"]:.1f}'
-                             if result["mean_rt"] != "" else ""),
-                            (f'{result["median_rt"]:.1f}'
-                             if result["median_rt"] != "" else ""),
-                            (f'{result["mean_late_rt"]:.1f}'
-                             if result["mean_late_rt"] != "" else ""),
-                            (f'{result["hit_rate_h1"]:.4f}'
-                             if result["hit_rate_h1"] != "" else ""),
-                            (f'{result["hit_rate_h2"]:.4f}'
-                             if result["hit_rate_h2"] != "" else ""),
-                            (f'{result["mean_rt_h1"]:.1f}'
-                             if result["mean_rt_h1"] != "" else ""),
-                            (f'{result["mean_rt_h2"]:.1f}'
-                             if result["mean_rt_h2"] != "" else ""),
-                            (f'{result["n_fa"] / (result["elapsed"] / 60.0):.2f}'
-                             if result["elapsed"] > 0 else ""),
-                            f'{result["time_at_risk"]:.3f}',
-                            f'{P["frmrate_measured"]:.3f}',
-                            result["n_dropped"], int(result["completed"]),
+                            TASK_VERSION, block_seed,
+                            f'{P["practice_duration"]:g}' if do_practice else "",
+                            f'{P["isi_mean"]:.4f}', f"{duration:.3f}",
+                            f"{target_rate(P):g}", target_rate_unit(P),
+                            r["n_trials"], r["n_targets"], r["n_nontargets"],
+                            r["n_hits"], r["n_misses"], r["n_late"],
+                            r["n_fa"], r["n_cr"],
+                            fmt(r["hit_rate"], 4), fmt(r["fa_rate"], 4),
+                            fmt(r["dprime"], 3), fmt(r["criterion"], 3),
+                            fmt(r["mean_rt"], 1), fmt(r["median_rt"], 1),
+                            int(r["completed"]), r["end_reason"],
+                            f'{P["symbol_height"]:g}', "",
+                            f'{P["frmrate_measured"]:.2f}', r["n_dropped"],
                         ])
-                        bk_file.flush()
+                        sm_file.flush()
 
-                if phase == "test" and result:
-                    test_result = result
+                if phase == "test" and r:
+                    test_result = r
 
-                if phase == "practice" and result:
-                    hr = result["hit_rate"]
+                if phase == "practice" and r:
+                    hr = r["hit_rate"]
                     n_practice = sum(1 for x in phases if x[0] == "practice")
                     retry = (hr != "" and hr < P["practice_pass_hit_rate"]
                              and practice_done < n_practice)
@@ -1101,11 +1001,11 @@ try:
                             if retry else "")
                     show_text(win, text,
                               "Practice complete.\n\n"
-                              f"Repeats detected: {result['n_hits']} "
-                              f"of {result['n_targets']}\n"
-                              f"Missed: {result['n_misses'] - result['n_late']}\n"
-                              f"Pressed too late: {result['n_late']}\n"
-                              f"Presses with no repeat: {result['n_fa']}\n\n"
+                              f"Repeats detected: {r['n_hits']} "
+                              f"of {r['n_targets']}\n"
+                              f"Missed: {r['n_misses'] - r['n_late']}\n"
+                              f"Pressed too late: {r['n_late']}\n"
+                              f"Presses with no repeat: {r['n_fa']}\n\n"
                               + tail + "\n\nPress any key to continue.")
                     if not retry:
                         practice_done = n_practice
@@ -1123,19 +1023,8 @@ try:
             traceback.print_exc()
             print("---------------------\n")
         finally:
-            try:
-                fname = data_path(subj, f"s{subj}_{run_id}_params.json")
-                with open(fname) as f:
-                    payload = json.load(f)
-                payload["instruction_screen_secs"] = round(instr_secs, 3)
-                payload["experiment_secs"] = round(core.getTime() - exp_start, 3)
-                payload["ended"] = datetime.now().isoformat(timespec="milliseconds")
-                with open(fname, "w") as f:
-                    json.dump(payload, f, indent=2, default=str)
-            except Exception:
-                pass
-            ev_file.close()
-            bk_file.close()
+            tr_file.close()
+            sm_file.close()
             win.close()
             core.quit()
 
