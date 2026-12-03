@@ -55,7 +55,7 @@ try:
         # isi_mean, stream_duration and the target rate above are defaults:
         # they can be changed in the start-up dialog for each participant.
         min_repeat_gap=10,
-        min_event_gap_s=2.0,
+        min_target_gap=1,             # min distance between targets, in symbols; 1 = back-to-back targets allowed
         first_event_min_s=6.0,
         symbols="ACDEFHJKMNPRTUVWXY3479",  # visually confusable characters excluded
 
@@ -169,10 +169,7 @@ try:
 
 
     def min_gap_presentations(p):
-        soa = min_soa(p)
-        return max(int(p["target_lag"]) + 1,
-                   int(np.ceil(p["min_event_gap_s"] / soa)),
-                   int(np.ceil(p["response_window"] / soa)))
+        return max(1, int(p["min_target_gap"]))
 
 
     # ---- Timing and parameter checks ----
@@ -233,15 +230,17 @@ try:
             # many can fit in the stream.
             gap = min_gap_presentations(p)
             prop = target_proportion(p)
-            if prop > 1.0 / gap:
+            if gap == 1 and prop >= 1.0:
+                problems.append("the target rate must be below 100% of symbols")
+            elif gap > 1 and prop > 1.0 / gap:
                 if p["target_rate_mode"] == "per_presentation":
                     limit = f"at most {100.0 / gap:.1f}% of symbols"
                 else:
                     limit = (f"at most {60.0 / soa_of(p) / gap:.1f} targets "
                              f"per minute")
                 problems.append(
-                    f"too many targets: with these timings targets must be at "
-                    f"least {gap} symbols apart, so {limit} can be targets")
+                    f"too many targets: targets must be at least {gap} "
+                    f"symbols apart, so {limit} can be targets")
         return problems
 
 
@@ -318,8 +317,10 @@ try:
               f"{int(round(prop * s['n_presentations_approx']))} in the "
               f"{duration_text(p['stream_duration'])} main task")
         print(f"  no other symbol repeats within {no_repeat_window(p)} symbols")
-        print(f"  response window {s['response_window']:.2f}s; targets at "
-              f"least {s['min_target_spacing']:.2f}s apart")
+        gap = min_gap_presentations(p)
+        print(f"  response window {s['response_window']:.2f}s; targets are placed "
+              f"at random" + (", and can come back to back" if gap == 1 else
+                              f", at least {gap} symbols apart"))
         if s["late_response_window"] > 0:
             print(f"  presses {s['response_window']:.2f}-"
                   f"{s['response_window'] + s['late_response_window']:.2f}s "
@@ -405,24 +406,22 @@ try:
 
         span = last_ok + 1 - first_ok
         n_requested = n_targets
-        if span <= 0:
-            n_targets = 0
-        elif n_targets > 0 and span // min_gap < n_targets:
-            n_targets = max(0, int(span // min_gap) - 1)
+        max_fit = (span + min_gap - 1) // min_gap if span > 0 else 0
+        n_targets = max(0, min(n_targets, max_fit))
         if n_targets < n_requested:
             print(f"[only {n_targets} of the {n_requested} requested targets "
                   f"fit in this stream]")
 
-        mean_gap = span / n_targets if n_targets else span
-        extra = max(0.0, mean_gap - min_gap)
-        p_geom = 1.0 / (1.0 + extra) if extra > 0 else 1.0
-
-        # Geometric gaps above min_gap give a flat hazard, so targets can't be anticipated.
+        # Targets go at random positions between first_ok and last_ok, at least
+        # min_gap apart. Every arrangement that meets the spacing is equally
+        # likely, so targets are spread evenly over the whole run, the number is
+        # exact, and (with min_gap = 1) back-to-back targets happen by chance.
         slots = set()
-        i = first_ok + int(rng.integers(0, min_gap + 1))
-        while i <= last_ok and len(slots) < n_targets:
-            slots.add(int(i))
-            i += min_gap + int(rng.geometric(p_geom)) - 1
+        if n_targets > 0:
+            free = span - (n_targets - 1) * (min_gap - 1)
+            picks = np.sort(rng.choice(free, size=n_targets, replace=False))
+            slots = {int(first_ok + x + k * (min_gap - 1))
+                     for k, x in enumerate(picks)}
 
         syms = list(dict.fromkeys(p["symbols"]))
         seq_sym = [None] * n_pres
@@ -467,15 +466,11 @@ try:
         lag = int(p["target_lag"])
         min_gap = min_gap_presentations(p)
         no_repeat = no_repeat_window(p)
-        min_spacing_s = max(p["min_event_gap_s"], p["response_window"])
 
         targets = [s["idx"] for s in stream if s["is_target"]]
         for a, b in zip(targets, targets[1:]):
             if b - a < min_gap:
                 problems.append(f"targets {a} and {b} are only {b - a} apart")
-            gap_s = stream[b]["onset"] - stream[a]["onset"]
-            if gap_s < min_spacing_s - 1e-9:
-                problems.append(f"targets {a} and {b} are only {gap_s:.2f}s apart")
         if targets and stream[targets[0]]["onset"] < p["first_event_min_s"] - 1e-9:
             problems.append(f"first target at {stream[targets[0]]['onset']:.1f}s, "
                             f"before {p['first_event_min_s']}s")
@@ -621,7 +616,7 @@ try:
                 retention_interval_mean_s=retention_interval(P),
                 symbols_per_min=60.0 / soa_of(P),
                 n_presentations_approx=int(P["stream_duration"] // soa_of(P)),
-                min_event_gap_presentations=min_gap_presentations(P),
+                min_target_gap_presentations=min_gap_presentations(P),
                 no_repeat_window=no_repeat_window(P),
             ),
         )

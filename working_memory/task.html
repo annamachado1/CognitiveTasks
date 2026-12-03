@@ -7,8 +7,8 @@
 <link rel="icon" href="data:,">
 <!--
   Browser version of working_memory/vwm_repeat_detection_task.py.
-  Same parameters, sequence rules (truncated-normal ISIs, geometric target
-  spacing, no-repeat window), scoring (hit / late / false alarm / duplicate),
+  Same parameters, sequence rules (truncated-normal ISIs, targets at random
+  positions with back-to-back targets allowed, no-repeat window), scoring (hit / late / false alarm / duplicate),
   practice-with-retry logic and output columns.
 
   DOWNLOAD-ONLY VERSION: nothing is sent anywhere. At the end of each run the
@@ -169,7 +169,7 @@ const P = {
   // isi_mean, stream_duration and the target rate above are defaults: they
   // can be changed on the start page for each session.
   min_repeat_gap: 10,
-  min_event_gap_s: 2.0,
+  min_target_gap: 1,            // min distance between targets, in symbols; 1 = back-to-back targets allowed
   first_event_min_s: 6.0,
   symbols: "ACDEFHJKMNPRTUVWXY3479",
 
@@ -270,10 +270,7 @@ const minSoa = p => p.symbol_dur + p.isi_min;
 const maxSoa = p => p.symbol_dur + p.isi_max;
 const retentionInterval = p => p.target_lag * soaOf(p);
 const noRepeatWindow = p => Math.max(p.min_repeat_gap, p.target_lag);
-const minGapPresentations = p => {
-  const soa = minSoa(p);
-  return Math.max(p.target_lag + 1, Math.ceil(p.min_event_gap_s / soa), Math.ceil(p.response_window / soa));
-};
+const minGapPresentations = p => Math.max(1, Math.floor(p.min_target_gap));
 const frameDur = p => 1 / (p.frmrate_measured || p.frmrate_expected);
 
 function resolveTiming(p) {
@@ -308,13 +305,13 @@ function checkParams(p) {
   if (!(p.stream_duration > 0)) problems.push("the main task length must be positive");
   if (!(targetRate(p) > 0)) problems.push("the target rate must be positive");
   else if (!problems.length) {
-    // Targets must be at least minGap symbols apart, which caps how many can fit in the stream.
-    const gap = minGapPresentations(p);
-    if (targetProportion(p) > 1 / gap) {
+    const gap = minGapPresentations(p), prop = targetProportion(p);
+    if (gap === 1 && prop >= 1) problems.push("the target rate must be below 100% of symbols");
+    else if (gap > 1 && prop > 1 / gap) {
       const limit = p.target_rate_mode === "per_presentation"
         ? `at most ${(100 / gap).toFixed(1)}% of symbols`
         : `at most ${(60 / soaOf(p) / gap).toFixed(1)} targets per minute`;
-      problems.push(`too many targets: with these timings targets must be at least ${gap} symbols apart, so ${limit} can be targets`);
+      problems.push(`too many targets: targets must be at least ${gap} symbols apart, so ${limit} can be targets`);
     }
   }
   return problems;
@@ -418,20 +415,24 @@ function buildSequence(rng, duration, p) {
 
   const span = lastOk + 1 - firstOk;
   const nRequested = nTargets;
-  if (span <= 0) nTargets = 0;
-  else if (nTargets > 0 && Math.floor(span / minGap) < nTargets) nTargets = Math.max(0, Math.floor(span / minGap) - 1);
+  const maxFit = span > 0 ? Math.floor((span + minGap - 1) / minGap) : 0;
+  nTargets = Math.max(0, Math.min(nTargets, maxFit));
   if (nTargets < nRequested) console.warn(`only ${nTargets} of the ${nRequested} requested targets fit in this stream`);
 
-  const meanGap = nTargets ? span / nTargets : span;
-  const extra = Math.max(0, meanGap - minGap);
-  const pGeom = extra > 0 ? 1 / (1 + extra) : 1;
-
-  // Geometric gaps above minGap give a flat hazard, so targets can't be anticipated.
+  // Targets go at random positions between firstOk and lastOk, at least minGap
+  // apart. Every arrangement that meets the spacing is equally likely, so
+  // targets are spread evenly over the whole run, the number is exact, and
+  // (with minGap = 1) back-to-back targets happen by chance.
   const slots = new Set();
-  let i = firstOk + rng.integers(minGap + 1);
-  while (i <= lastOk && slots.size < nTargets) {
-    slots.add(i);
-    i += minGap + rng.geometric(pGeom) - 1;
+  if (nTargets > 0) {
+    const free = span - (nTargets - 1) * (minGap - 1);
+    const pool = Array.from({ length: free }, (_, k) => k);
+    for (let k = 0; k < nTargets; k++) {             // partial Fisher-Yates: nTargets distinct picks
+      const j = k + rng.integers(free - k);
+      [pool[k], pool[j]] = [pool[j], pool[k]];
+    }
+    pool.slice(0, nTargets).sort((a, b) => a - b)
+      .forEach((x, k) => slots.add(firstOk + x + k * (minGap - 1)));
   }
 
   const syms = [...new Set(p.symbols)];
@@ -466,13 +467,10 @@ function buildSequence(rng, duration, p) {
 function validateSequence(stream, p) {
   const problems = [], lag = p.target_lag;
   const minGap = minGapPresentations(p), noRepeat = noRepeatWindow(p);
-  const minSpacing = Math.max(p.min_event_gap_s, p.response_window);
   const targets = stream.filter(s => s.is_target).map(s => s.idx);
   for (let k = 1; k < targets.length; k++) {
     const a = targets[k - 1], b = targets[k];
     if (b - a < minGap) problems.push(`targets ${a} and ${b} are only ${b - a} apart`);
-    const gap = stream[b].onset - stream[a].onset;
-    if (gap < minSpacing - 1e-9) problems.push(`targets ${a} and ${b} are only ${gap.toFixed(2)}s apart`);
   }
   if (targets.length && stream[targets[0]].onset < p.first_event_min_s - 1e-9)
     problems.push(`first target at ${stream[targets[0]].onset.toFixed(1)}s`);
@@ -825,7 +823,7 @@ async function runExperiment(subj, doPractice) {
       retention_interval_mean_s: retentionInterval(P),
       symbols_per_min: 60 / soaOf(P),
       n_presentations_approx: Math.floor(P.stream_duration / soaOf(P)),
-      min_event_gap_presentations: minGapPresentations(P),
+      min_target_gap_presentations: minGapPresentations(P),
       no_repeat_window: noRepeatWindow(P),
     },
   };
